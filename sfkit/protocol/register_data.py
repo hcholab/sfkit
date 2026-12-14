@@ -12,6 +12,22 @@ from sfkit.api import (
 from sfkit.encryption.mpc.encrypt_data import encrypt_data
 from sfkit.utils import constants
 from sfkit.utils.helper_functions import authenticate_user, condition_or_fail
+from sfkit.utils.sfskat_protocol import (
+    maf_label,
+    parse_ancestries,
+    parse_chromosomes,
+    parse_covariate_columns,
+    parse_global_max_maf,
+    parse_list_param,
+    prepared_dir,
+)
+from sfkit.utils.tractor_helper_functions import (
+    CONVERTER as TRACTOR_CONVERTER,
+    read_chrom_sizes,
+    tractor_parameters,
+    tractor_stream_file,
+    tractor_stream_prefixes,
+)
 
 
 def register_data(
@@ -50,6 +66,10 @@ def register_data(
             geno_binary_file_prefix, data_path = validate_sfgwas_lmm(
                 doc_ref_dict, username, data_path, geno_binary_file_prefix
             )
+        elif study_type == "SF-GWAS-TRACTOR":
+            geno_binary_file_prefix, data_path = validate_sftractor(
+                doc_ref_dict, username, data_path, geno_binary_file_prefix
+            )
         elif study_type == "MPC-GWAS":
             data_path = validate_mpcgwas(doc_ref_dict, username, data_path, role)
         elif study_type == "PCA":
@@ -70,7 +90,7 @@ def register_data(
             update_firestore(f"update_firestore::DATA_HASH={data_hash}")
 
         with open(os.path.join(constants.SFKIT_DIR, "data_path.txt"), "w") as f:
-            if study_type in ["SF-GWAS", "SF-GWAS-LMM"]:
+            if study_type in ["SF-GWAS", "SF-GWAS-LMM", "SF-GWAS-TRACTOR"]:
                 f.write(geno_binary_file_prefix + "\n")
             f.write(data_path + "\n")
 
@@ -122,6 +142,75 @@ def validate_sfgwas(
     )
     print(f"Your data has {num_inds} individuals and {num_snps} SNPs.")
 
+    return geno_binary_file_prefix, data_path
+
+
+def validate_sftractor(
+    doc_ref_dict: dict, username: str, data_path: str, geno_binary_file_prefix: str
+) -> Tuple[str, str]:
+    """
+    Validate data for the SF-Tractor workflow (study type SF-GWAS-TRACTOR): everything
+    validate_sfgwas checks, plus the Tractor parameters, the covariate count, a PGEN file
+    set for every chromosome in chrom_sizes.txt, and the three Tractor streams of every
+    genotype block (see sfkit/utils/tractor_helper_functions.py), which sfgwas reads
+    as raw NUM_INDS x block-size matrices without any other check.
+    """
+    geno_binary_file_prefix, data_path = validate_sfgwas(
+        doc_ref_dict, username, data_path, geno_binary_file_prefix
+    )
+
+    parameters = doc_ref_dict["parameters"]
+    try:
+        labels, _, _ = tractor_parameters(parameters)
+    except ValueError as e:
+        condition_or_fail(False, str(e))
+
+    num_inds = int(doc_ref_dict["personal_parameters"][username]["NUM_INDS"]["value"])
+    num_snps = int(parameters["num_snps"]["value"])
+    num_covs_value = parameters.get("num_covs", {}).get("value", "")
+    if num_covs_value == "":
+        condition_or_fail(False, "num_covs is not set. Please set it and try again.")
+    cov_columns = num_cols(os.path.join(data_path, "cov.txt"))
+    condition_or_fail(
+        cov_columns == int(num_covs_value),
+        f"num_covs ({num_covs_value}) does not match the number of columns in cov.txt ({cov_columns})",
+    )
+
+    chrom_sizes_file = os.path.join(data_path, "chrom_sizes.txt")
+    condition_or_fail(os.path.isfile(chrom_sizes_file), f"Could not find {chrom_sizes_file}")
+    try:
+        chrom_sizes = read_chrom_sizes(chrom_sizes_file)
+    except ValueError as e:
+        condition_or_fail(False, str(e))
+    condition_or_fail(
+        sum(chrom_sizes) == num_snps,
+        f"The chromosome sizes in chrom_sizes.txt add up to {sum(chrom_sizes)} SNPs, but num_snps is {num_snps}",
+    )
+
+    # with PGEN genotypes, block b is chromosome b + 1
+    stream_prefixes = tractor_stream_prefixes(data_path).values()
+    for block, size in enumerate(chrom_sizes):
+        for suffix in ["pgen", "pvar", "psam"]:
+            geno_file = f"{geno_binary_file_prefix % (block + 1)}.{suffix}"
+            condition_or_fail(os.path.isfile(geno_file), f"Could not find {geno_file} file.")
+        for prefix in stream_prefixes:
+            stream_file = tractor_stream_file(prefix, block)
+            condition_or_fail(
+                os.path.isfile(stream_file),
+                f"Could not find {stream_file}; convert Tractor's output with {TRACTOR_CONVERTER}",
+            )
+            expected = num_inds * size
+            actual = os.path.getsize(stream_file)
+            condition_or_fail(
+                actual == expected,
+                f"{stream_file} has {actual} bytes, but should have NUM_INDS x SNPs in chromosome {block + 1} "
+                f"= {num_inds} x {size} = {expected}",
+            )
+
+    print(
+        f"Your Tractor data has {len(chrom_sizes)} chromosomes and {cov_columns} covariates; "
+        f"ancestry 0 is {labels[0]} and ancestry 1 is {labels[1]}."
+    )
     return geno_binary_file_prefix, data_path
 
 
@@ -296,12 +385,12 @@ def validate_skat(
     """
     Validate data for the SF-SKAT workflow.
 
-    SF-SKAT does not run data preparation itself: data_path must already contain
-    a `prepared/` directory tree produced by running `secure-rvas prepare --party 1`
-    (Cohort A) or `secure-rvas prepare --party 2` (Cohort B, using Cohort A's
-    public variant lists) out-of-band (see https://github.com/swanhong/secure-skat).
-    data_path is the directory that *contains* `prepared/` (i.e. secure-rvas's
-    `run_dir`); results are written next to it, so it must be writable.
+    SF-SKAT does not run data preparation itself: data_path must be the `run_dir` in
+    which `secure-rvas prepare --party 1` (Cohort A) or `secure-rvas prepare --party 2`
+    (Cohort B, using Cohort A's public variant list) was run out-of-band (see
+    https://github.com/swanhong/secure-skat), or a directory holding a copy of its
+    `prepared/` tree. Only the files that `secure-rvas party` reads are checked.
+    Results are written into data_path, so it must be writable.
 
     Only called for roles 1 (Cohort A) and 2 (Cohort B) -- role 0 (auxiliary)
     holds no data and never reaches this function.
@@ -312,31 +401,35 @@ def validate_skat(
         using_demo()
 
     parameters = doc_ref_dict["parameters"]
-    # secure-rvas upper-cases ancestry labels when naming prepared/<ancestry>
-    ancestries = [
-        a.strip().upper()
-        for a in parameters["ancestries"]["value"].split(",")
-        if a.strip()
-    ]
-    chromosomes = [
-        c.strip() for c in parameters["chromosomes"]["value"].split(",") if c.strip()
-    ]
-    num_phenotypes = len(
-        [p for p in parameters["phenotype_columns"]["value"].split(",") if p.strip()]
-    )
-    num_cov = int(parameters["num_cov"]["value"])
+    ancestries = parse_ancestries(parameters["ancestries"]["value"])
+    chromosomes = parse_chromosomes(parameters["chromosomes"]["value"])
+    num_phenotypes = len(parse_list_param(parameters["phenotype_columns"]["value"], []))
+    covariate_columns = parse_covariate_columns(parameters)
     cohort = "A" if role == "1" else "B"
+    prepared = prepared_dir(data_path, ancestries, chromosomes)
+
+    condition_or_fail(
+        len(set(covariate_columns)) == len(covariate_columns),
+        "covariate_columns must not repeat a name",
+    )
+    try:
+        global_max_maf = parse_global_max_maf(parameters.get("global_max_maf", {}).get("value"))
+    except ValueError:
+        global_max_maf = []
+    condition_or_fail(
+        bool(global_max_maf)
+        and len(set(global_max_maf)) == len(global_max_maf)
+        and all(0 < threshold <= 0.5 for threshold in global_max_maf),
+        "global_max_maf must list distinct thresholds in (0, 0.5]",
+    )
 
     for ancestry in ancestries:
         for chromosome in chromosomes:
-            chr_dir = os.path.join(data_path, "prepared", ancestry, f"chr{chromosome}")
-            # `secure-rvas prepare` links chr_dir into prepared_cache_dir when that is
-            # set, and such a link dangles if the cache isn't visible at the same path
-            # (e.g. when only data_path is mounted into a container)
+            chr_dir = os.path.join(prepared, ancestry, f"chr{chromosome}")
             condition_or_fail(
                 os.path.isdir(chr_dir),
                 (
-                    f"{chr_dir} is a broken link (is prepared_cache_dir accessible?)"
+                    f"{chr_dir} is a broken link to {os.readlink(chr_dir)}"
                     if os.path.islink(chr_dir)
                     else f"Could not find {chr_dir}"
                 ),
@@ -348,39 +441,62 @@ def validate_skat(
                     os.path.isdir(os.path.join(cohort_dir, genotype_dir)),
                     f"Could not find {cohort_dir}/{genotype_dir}",
                 )
-            for path in [
-                os.path.join(chr_dir, "genes.txt"),
-                os.path.join(chr_dir, "block_sizes.txt"),
-                os.path.join(cohort_dir, "cov.txt"),
-                os.path.join(cohort_dir, "pheno.txt"),
-            ]:
+            genes_file = os.path.join(chr_dir, "genes.txt")
+            block_sizes_file = os.path.join(chr_dir, "block_sizes.txt")
+            for path in [genes_file, block_sizes_file]:
                 condition_or_fail(os.path.isfile(path), f"Could not find {path}")
-
             condition_or_fail(
-                num_rows(os.path.join(chr_dir, "genes.txt"))
-                == num_rows(os.path.join(chr_dir, "block_sizes.txt")),
+                num_rows(genes_file) == num_rows(block_sizes_file),
                 f"genes.txt and block_sizes.txt in {chr_dir} have different number of rows",
             )
-            # secure-rvas reshapes these files by the configured column counts, so a
-            # mismatch would crash it or, worse, silently scramble the data
+            # the site cohort's allele counts per gene, from which secure-rvas computes
+            # each variant's minor allele frequency over both cohorts for global_max_maf
+            count_files = ["allele_counts.txt", "private_allele_counts.txt"] if role == "2" else ["allele_counts.txt"]
+            for count_file in count_files:
+                path = os.path.join(cohort_dir, count_file)
+                condition_or_fail(
+                    os.path.isfile(path),
+                    f"Could not find {path}; prepare the data again with the current secure-rvas",
+                )
+                condition_or_fail(
+                    num_rows(path) == num_rows(genes_file),
+                    f"{count_file} and genes.txt in {chr_dir} have different number of rows",
+                )
+
+        # secure-rvas reads the samples' covariates and phenotypes from the first
+        # chromosome only, and reshapes them by the configured column counts, so a
+        # mismatch would crash it or, worse, silently scramble the data
+        cohort_dir = os.path.join(prepared, ancestry, f"chr{chromosomes[0]}", cohort)
+        cov_file = os.path.join(cohort_dir, "cov.txt")
+        pheno_file = os.path.join(cohort_dir, "pheno.txt")
+        for path in [cov_file, pheno_file]:
+            condition_or_fail(os.path.isfile(path), f"Could not find {path}")
+        condition_or_fail(
+            num_cols(cov_file) == len(covariate_columns),
+            f"covariate_columns does not match the number of columns in {cov_file}",
+        )
+        condition_or_fail(
+            num_cols(pheno_file) == num_phenotypes,
+            f"phenotype_columns does not match the number of columns in {pheno_file}",
+        )
+        condition_or_fail(
+            num_rows(cov_file) == num_rows(pheno_file),
+            f"cov.txt and pheno.txt in {cohort_dir} have different number of rows",
+        )
+        # and the size of the site cohort the allele counts were taken from
+        cohort_size_file = os.path.join(cohort_dir, "cohort_size.txt")
+        condition_or_fail(os.path.isfile(cohort_size_file), f"Could not find {cohort_size_file}")
+        with open(cohort_size_file) as f:
             condition_or_fail(
-                num_cols(os.path.join(cohort_dir, "cov.txt")) == num_cov,
-                f"num_cov does not match the number of columns in {cohort_dir}/cov.txt",
-            )
-            condition_or_fail(
-                num_cols(os.path.join(cohort_dir, "pheno.txt")) == num_phenotypes,
-                f"phenotype_columns does not match the number of columns in {cohort_dir}/pheno.txt",
-            )
-            condition_or_fail(
-                num_rows(os.path.join(cohort_dir, "cov.txt"))
-                == num_rows(os.path.join(cohort_dir, "pheno.txt")),
-                f"cov.txt and pheno.txt in {cohort_dir} have different number of rows",
+                f.read().strip().isdigit(),
+                f"{cohort_size_file} must hold the number of samples in the cohort",
             )
 
         # secure-rvas only writes its results and metrics under data_path once the
         # whole protocol has finished, so make sure up front that it will be able to
-        for output in ["secure", "metrics"]:
-            output_dir = os.path.join(data_path, output, ancestry)
+        outputs = [os.path.join("secure", ancestry, maf_label(threshold)) for threshold in global_max_maf]
+        for output in outputs + [os.path.join("metrics", ancestry)]:
+            output_dir = os.path.join(data_path, output)
             while not os.path.isdir(output_dir):
                 output_dir = os.path.dirname(output_dir)
             condition_or_fail(

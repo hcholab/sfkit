@@ -119,10 +119,10 @@ def plot_assoc(plot_file: str, new_assoc_file: str) -> None:
 
 def copy_results_to_cloud_storage(role: str, data_path: str, output_directory: str) -> None:
     os.makedirs(output_directory, exist_ok=True)
-    if "sfgwas" in output_directory:
-        shutil.copyfile(
-            f"{constants.EXECUTABLES_PREFIX}sfgwas/cache/party{role}/Qpc.txt", f"{output_directory}/Qpc.txt"
-        )
+    qpc_file = f"{constants.EXECUTABLES_PREFIX}sfgwas/cache/party{role}/Qpc.txt"
+    # there are no PCs when the study removes none (sfgwas then skips PCA)
+    if "sfgwas" in output_directory and os.path.isfile(qpc_file):
+        shutil.copyfile(qpc_file, f"{output_directory}/Qpc.txt")
 
     try:
         storage_client = storage.Client()
