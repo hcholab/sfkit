@@ -1,3 +1,4 @@
+import select
 import subprocess
 from io import BytesIO
 from pathlib import Path
@@ -91,6 +92,32 @@ def test_run_sfprotocol_with_task_updates_protocol(mocker, tmp_path: Path, monke
         env = popen.call_args.kwargs["env"]
         assert env.get("PROTOCOL") == expected
         assert env["PID"] == "2"
+
+
+def test_run_sfprotocol_with_task_updates_force_quit(mocker, tmp_path: Path, monkeypatch) -> None:
+    # after the force-quit marker a data party gets 30 s of silence before it is killed, but
+    # CP0 keeps waiting: it prints the marker before the data parties sync with it to finish
+    monkeypatch.chdir(tmp_path)
+    mocker.patch("sfkit.utils.sfgwas_helper_functions.check_for_failure")
+    # one line at a time, and alive after the last one: the runner reads a line per select()
+    # and stops reading once the process has exited
+    script = f"echo before; sleep 0.5; echo {constants.FORCE_QUIT_MAGIC}; sleep 0.5; echo after; sleep 0.5"
+    real_popen, real_select = subprocess.Popen, select.select
+    mocker.patch(
+        "sfkit.utils.sfgwas_helper_functions.subprocess.Popen",
+        side_effect=lambda *args, **kwargs: real_popen(["bash", "-c", script], **kwargs),
+    )
+    for role, timeout_after_marker in [("1", 30), ("2", 30), ("0", 86_400)]:
+        timeouts = []
+        mocker.patch(
+            "sfkit.utils.sfgwas_helper_functions.select.select",
+            side_effect=lambda r, w, x, timeout: timeouts.append(timeout) or real_select(r, w, x, timeout),
+        )
+        sfgwas_helper_functions.run_sfprotocol_with_task_updates(["sfgwas"], "tractor", role)
+        assert timeouts[0] == 86_400
+        assert timeouts[-1] == timeout_after_marker
+        # the process ran to its end rather than being killed
+        assert "after" in (tmp_path / f"stdout_party{role}.txt").read_text().split("\n")
 
 
 def test_check_for_failure(mocker: Callable[..., Generator[MockerFixture, None, None]]):

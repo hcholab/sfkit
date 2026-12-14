@@ -89,9 +89,14 @@ def run_sfprotocol_with_task_updates(command_list: list, protocol: str, role: st
                 outfile.write(line + "\n")
                 if constants.SFKIT_PREFIX in line:
                     update_firestore(f"update_firestore::task={line.split(constants.SFKIT_PREFIX)[1]}")
-                elif "Output collectively decrypted and saved to" in line or (
-                    protocol == "pca" and f"Saved data to cache/party{role}/Qpc.txt" in line
-                ) or constants.FORCE_QUIT_MAGIC in line:
+                elif (
+                    "Output collectively decrypted and saved to" in line
+                    or (protocol == "pca" and f"Saved data to cache/party{role}/Qpc.txt" in line)
+                    # CP0 prints the force-quit marker as soon as its own part is done (with
+                    # plain-mult phase 3, often long before the data parties), then waits for
+                    # them to sync; killing it then makes the data parties fail with EOF
+                    or (constants.FORCE_QUIT_MAGIC in line and str(role) != "0")
+                ):
                     timeout = 30
 
                 check_for_failure(command_list, protocol, process, stream, line)
