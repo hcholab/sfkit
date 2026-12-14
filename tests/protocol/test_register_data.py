@@ -23,6 +23,9 @@ def test_register_data(mocker: Callable[..., Generator[MockerFixture, None, None
     mocker.patch("sfkit.protocol.register_data.validate_mpcgwas")
     mocker.patch("sfkit.protocol.register_data.validate_pca")
     mocker.patch("sfkit.protocol.register_data.validate_skat", return_value="data_path")
+    mocker.patch(
+        "sfkit.protocol.register_data.validate_sftractor", return_value=("/geno/ch%d", "/data")
+    )
     mocker.patch("sfkit.protocol.register_data.encrypt_mpcgwas")
     mocker.patch(
         "sfkit.protocol.register_data.checksumdir.dirhash", return_value="sha1hash"
@@ -56,6 +59,11 @@ def test_register_data(mocker: Callable[..., Generator[MockerFixture, None, None
     local_mock_doc_ref_dict["study_type"] = "SF-SKAT"
     register_data.register_data("geno_binary_file_prefix", "data_path")
 
+    # Test SF-GWAS-TRACTOR
+    local_mock_doc_ref_dict["study_type"] = "SF-GWAS-TRACTOR"
+    register_data.register_data("geno_binary_file_prefix", "data_path")
+    register_data.validate_sftractor.assert_called_once()
+
     # Test unknown study type
     local_mock_doc_ref_dict["study_type"] = "UNKNOWN-STUDY-TYPE"
     with pytest.raises(ValueError):
@@ -75,6 +83,131 @@ def test_register_data(mocker: Callable[..., Generator[MockerFixture, None, None
         return_value=local_mock_doc_ref_dict,
     )
     register_data.register_data("geno_binary_file_prefix", "data_path")
+
+
+def test_register_data_tractor_data_path(mocker, tmp_path: Path):
+    mocker.patch("sfkit.protocol.register_data.authenticate_user")
+    mocker.patch("sfkit.protocol.register_data.get_username", return_value="user@example.com")
+    mocker.patch("sfkit.protocol.register_data.update_firestore")
+    mocker.patch("sfkit.protocol.register_data.constants.SFKIT_DIR", str(tmp_path))
+    mocker.patch(
+        "sfkit.protocol.register_data.validate_sftractor", return_value=("/data/geno/ch%d", "/data")
+    )
+    mocker.patch(
+        "sfkit.protocol.register_data.get_doc_ref_dict",
+        return_value={
+            "status": {"user@example.com": "start"},
+            "participants": ["cp0@example.com", "user@example.com"],
+            "study_type": "SF-GWAS-TRACTOR",
+            "description": "",
+        },
+    )
+
+    assert register_data.register_data("", "") is True
+    # like SF-GWAS: the genotype prefix, then the data path
+    assert (tmp_path / "data_path.txt").read_text() == "/data/geno/ch%d\n/data\n"
+
+
+def make_tractor_data(data_path: Path, num_inds: int, chrom_sizes: list) -> str:
+    """the files an SF-Tractor data party registers; returns the genotype prefix"""
+    (data_path / "geno").mkdir(parents=True)
+    for chromosome in range(1, len(chrom_sizes) + 1):
+        for suffix in ("pgen", "pvar", "psam"):
+            (data_path / "geno" / f"ch{chromosome}.{suffix}").write_text("")
+    (data_path / "pheno.txt").write_text("1.5\t0\n" * num_inds)
+    (data_path / "cov.txt").write_text("0.1\t0.2\t0.3\n" * num_inds)
+    (data_path / "sample_keep.txt").write_text("".join(f"f{i}\ti{i}\n" for i in range(num_inds)))
+    (data_path / "snp_ids.txt").write_text("".join(f"rs{j}\n" for j in range(sum(chrom_sizes))))
+    (data_path / "chrom_sizes.txt").write_text("".join(f"{size}\n" for size in chrom_sizes))
+    (data_path / "tractor").mkdir()
+    for block, size in enumerate(chrom_sizes):
+        for stem in ("anc0.hapcount", "anc0.dosage", "anc1.dosage"):
+            (data_path / "tractor" / f"{stem}.{block}.bin").write_bytes(b"\x01" * (num_inds * size))
+    return str(data_path / "geno" / "ch%d")
+
+
+def test_validate_sftractor(mocker, tmp_path: Path):
+    def fail(condition: bool, message: str = "") -> None:
+        if not condition:
+            raise AssertionError(message)
+
+    mocker.patch("sfkit.protocol.register_data.condition_or_fail", fail)
+    data_path = tmp_path / "data"
+    geno_prefix = make_tractor_data(data_path, 4, [3, 0, 2])
+    doc_ref_dict = {
+        "demo": False,
+        "parameters": {
+            "num_snps": {"value": "5"},
+            "num_covs": {"value": "3"},
+            "tractor_ancestry_labels": {"value": "AFR,EUR"},
+            "tractor_count_threshold": {"value": "20"},
+            "tractor_det_tol": {"value": "1e-6"},
+        },
+        "personal_parameters": {"a@a.com": {"NUM_INDS": {"value": "4"}}},
+    }
+
+    def validate(doc: dict = doc_ref_dict):
+        return register_data.validate_sftractor(doc, "a@a.com", str(data_path), geno_prefix)
+
+    assert validate() == (geno_prefix, str(data_path))
+
+    # what validate_sfgwas checks, e.g. the number of individuals
+    wrong = copy.deepcopy(doc_ref_dict)
+    wrong["personal_parameters"]["a@a.com"]["NUM_INDS"]["value"] = "5"
+    with pytest.raises(AssertionError, match="NUM_INDS does not match"):
+        validate(wrong)
+
+    # the Tractor parameters
+    for key, value, message in [
+        ("tractor_ancestry_labels", "AFR", "two different names"),
+        ("tractor_ancestry_labels", "AFR,AFR", "two different names"),
+        ("tractor_ancestry_labels", "AFR,EUR,AMR", "two different names"),
+        ("tractor_count_threshold", "-1", "tractor_count_threshold"),
+        ("tractor_det_tol", "small", "tractor_det_tol"),
+    ]:
+        wrong = copy.deepcopy(doc_ref_dict)
+        wrong["parameters"][key]["value"] = value
+        with pytest.raises(AssertionError, match=message):
+            validate(wrong)
+
+    # the covariates
+    wrong = copy.deepcopy(doc_ref_dict)
+    wrong["parameters"]["num_covs"]["value"] = "2"
+    with pytest.raises(AssertionError, match=r"num_covs \(2\) does not match the number of columns in cov.txt \(3\)"):
+        validate(wrong)
+
+    # the chromosome sizes add up to num_snps
+    (data_path / "chrom_sizes.txt").write_text("3\n0\n1\n")
+    (data_path / "snp_ids.txt").write_text("".join(f"rs{j}\n" for j in range(5)))
+    with pytest.raises(AssertionError, match="add up to 4 SNPs, but num_snps is 5"):
+        validate()
+    (data_path / "chrom_sizes.txt").write_text("3\n0\nx\n")
+    with pytest.raises(AssertionError, match="line 3 of .*chrom_sizes.txt is not a number"):
+        validate()
+    (data_path / "chrom_sizes.txt").write_text("3\n0\n2\n")
+
+    # every chromosome's PGEN files
+    (data_path / "geno" / "ch3.pvar").unlink()
+    with pytest.raises(AssertionError, match="Could not find .*/geno/ch3.pvar file"):
+        validate()
+    (data_path / "geno" / "ch3.pvar").write_text("")
+
+    # every block's streams, each NUM_INDS x the block's SNPs bytes (an empty block has empty files)
+    (data_path / "tractor" / "anc1.dosage.2.bin").unlink()
+    with pytest.raises(AssertionError, match="Could not find .*/tractor/anc1.dosage.2.bin; convert Tractor's output"):
+        validate()
+    (data_path / "tractor" / "anc1.dosage.2.bin").write_bytes(b"\x00" * 7)
+    with pytest.raises(
+        AssertionError,
+        match="anc1.dosage.2.bin has 7 bytes, but should have NUM_INDS x SNPs in chromosome 3 = 4 x 2 = 8",
+    ):
+        validate()
+    (data_path / "tractor" / "anc1.dosage.2.bin").write_bytes(b"\x00" * 8)
+    (data_path / "tractor" / "anc0.hapcount.1.bin").write_bytes(b"\x00")
+    with pytest.raises(AssertionError, match="anc0.hapcount.1.bin has 1 bytes"):
+        validate()
+    (data_path / "tractor" / "anc0.hapcount.1.bin").write_bytes(b"")
+    assert validate() == (geno_prefix, str(data_path))
 
 
 def test_encrypt_mpcgwas(mocker: Callable[..., Generator[MockerFixture, None, None]]):

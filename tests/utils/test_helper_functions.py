@@ -107,6 +107,7 @@ def test_copy_results_to_cloud_storage(mocker: Callable[..., Generator[MockerFix
     mocker.patch("os.makedirs")
     mocker.patch("shutil.copyfile")
     mocker.patch("os.listdir", return_value=["Qpc.txt"])
+    mocker.patch("os.path.isfile", return_value=True)
 
     mock_storage_client = mocker.patch("google.cloud.storage.Client")
     mock_bucket = mocker.MagicMock(spec=storage.Bucket)
@@ -130,6 +131,12 @@ def test_copy_results_to_cloud_storage(mocker: Callable[..., Generator[MockerFix
     # failure case
     mock_storage_client = mocker.patch("google.cloud.storage.Client", side_effect=Exception("test"))
     helper_functions.copy_results_to_cloud_storage("1", "bucket_name/prefix", "output_directory")
+
+    # without PCA (no PCs removed, e.g. in SF-Tractor's demo) there is no Qpc.txt to add
+    mocker.patch("os.path.isfile", return_value=False)
+    shutil.copyfile.reset_mock()
+    helper_functions.copy_results_to_cloud_storage("1", "bucket_name/prefix", "sfgwas_output_directory")
+    shutil.copyfile.assert_not_called()
 
 
 def test_copy_to_out_folder(mocker: Callable[..., Generator[MockerFixture, None, None]]):

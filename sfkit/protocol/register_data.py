@@ -21,6 +21,13 @@ from sfkit.utils.sfskat_protocol import (
     parse_list_param,
     prepared_dir,
 )
+from sfkit.utils.tractor_helper_functions import (
+    CONVERTER as TRACTOR_CONVERTER,
+    read_chrom_sizes,
+    tractor_parameters,
+    tractor_stream_file,
+    tractor_stream_prefixes,
+)
 
 
 def register_data(
@@ -59,6 +66,10 @@ def register_data(
             geno_binary_file_prefix, data_path = validate_sfgwas_lmm(
                 doc_ref_dict, username, data_path, geno_binary_file_prefix
             )
+        elif study_type == "SF-GWAS-TRACTOR":
+            geno_binary_file_prefix, data_path = validate_sftractor(
+                doc_ref_dict, username, data_path, geno_binary_file_prefix
+            )
         elif study_type == "MPC-GWAS":
             data_path = validate_mpcgwas(doc_ref_dict, username, data_path, role)
         elif study_type == "PCA":
@@ -79,7 +90,7 @@ def register_data(
             update_firestore(f"update_firestore::DATA_HASH={data_hash}")
 
         with open(os.path.join(constants.SFKIT_DIR, "data_path.txt"), "w") as f:
-            if study_type in ["SF-GWAS", "SF-GWAS-LMM"]:
+            if study_type in ["SF-GWAS", "SF-GWAS-LMM", "SF-GWAS-TRACTOR"]:
                 f.write(geno_binary_file_prefix + "\n")
             f.write(data_path + "\n")
 
@@ -131,6 +142,75 @@ def validate_sfgwas(
     )
     print(f"Your data has {num_inds} individuals and {num_snps} SNPs.")
 
+    return geno_binary_file_prefix, data_path
+
+
+def validate_sftractor(
+    doc_ref_dict: dict, username: str, data_path: str, geno_binary_file_prefix: str
+) -> Tuple[str, str]:
+    """
+    Validate data for the SF-Tractor workflow (study type SF-GWAS-TRACTOR): everything
+    validate_sfgwas checks, plus the Tractor parameters, the covariate count, a PGEN file
+    set for every chromosome in chrom_sizes.txt, and the three Tractor streams of every
+    genotype block (see sfkit/utils/tractor_helper_functions.py), which sfgwas reads
+    as raw NUM_INDS x block-size matrices without any other check.
+    """
+    geno_binary_file_prefix, data_path = validate_sfgwas(
+        doc_ref_dict, username, data_path, geno_binary_file_prefix
+    )
+
+    parameters = doc_ref_dict["parameters"]
+    try:
+        labels, _, _ = tractor_parameters(parameters)
+    except ValueError as e:
+        condition_or_fail(False, str(e))
+
+    num_inds = int(doc_ref_dict["personal_parameters"][username]["NUM_INDS"]["value"])
+    num_snps = int(parameters["num_snps"]["value"])
+    num_covs_value = parameters.get("num_covs", {}).get("value", "")
+    if num_covs_value == "":
+        condition_or_fail(False, "num_covs is not set. Please set it and try again.")
+    cov_columns = num_cols(os.path.join(data_path, "cov.txt"))
+    condition_or_fail(
+        cov_columns == int(num_covs_value),
+        f"num_covs ({num_covs_value}) does not match the number of columns in cov.txt ({cov_columns})",
+    )
+
+    chrom_sizes_file = os.path.join(data_path, "chrom_sizes.txt")
+    condition_or_fail(os.path.isfile(chrom_sizes_file), f"Could not find {chrom_sizes_file}")
+    try:
+        chrom_sizes = read_chrom_sizes(chrom_sizes_file)
+    except ValueError as e:
+        condition_or_fail(False, str(e))
+    condition_or_fail(
+        sum(chrom_sizes) == num_snps,
+        f"The chromosome sizes in chrom_sizes.txt add up to {sum(chrom_sizes)} SNPs, but num_snps is {num_snps}",
+    )
+
+    # with PGEN genotypes, block b is chromosome b + 1
+    stream_prefixes = tractor_stream_prefixes(data_path).values()
+    for block, size in enumerate(chrom_sizes):
+        for suffix in ["pgen", "pvar", "psam"]:
+            geno_file = f"{geno_binary_file_prefix % (block + 1)}.{suffix}"
+            condition_or_fail(os.path.isfile(geno_file), f"Could not find {geno_file} file.")
+        for prefix in stream_prefixes:
+            stream_file = tractor_stream_file(prefix, block)
+            condition_or_fail(
+                os.path.isfile(stream_file),
+                f"Could not find {stream_file}; convert Tractor's output with {TRACTOR_CONVERTER}",
+            )
+            expected = num_inds * size
+            actual = os.path.getsize(stream_file)
+            condition_or_fail(
+                actual == expected,
+                f"{stream_file} has {actual} bytes, but should have NUM_INDS x SNPs in chromosome {block + 1} "
+                f"= {num_inds} x {size} = {expected}",
+            )
+
+    print(
+        f"Your Tractor data has {len(chrom_sizes)} chromosomes and {cov_columns} covariates; "
+        f"ancestry 0 is {labels[0]} and ancestry 1 is {labels[1]}."
+    )
     return geno_binary_file_prefix, data_path
 
 
