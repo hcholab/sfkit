@@ -90,7 +90,7 @@ FROM go AS sfkit-proxy
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 
 RUN git clone https://github.com/hcholab/sfkit-proxy . && \
-    git checkout 14eba92 && \
+    git checkout dcf01e8 && \
     go build && \
     # ensure the binary is built against the Go FIPS 140-3 module, fail if not
     go version -m sfkit-proxy | grep -E '\sGOFIPS140=v[0-9]'
