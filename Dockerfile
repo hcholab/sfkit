@@ -36,7 +36,7 @@ WORKDIR ${WORK}
 FROM go AS sfgwas
 
 RUN git clone https://github.com/hcholab/sfgwas . && \
-    git checkout 7a5649c && \
+    git checkout c010b9f && \
     go build && \
     # the synthetic Tractor dataset (20 individuals per data party) that config/tractor
     # points at, for SF-Tractor's demo
