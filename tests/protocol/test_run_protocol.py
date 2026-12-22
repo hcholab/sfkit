@@ -48,6 +48,17 @@ def test_run_protocol(mocker):
     mock_doc_ref_dict_copy["study_type"] = "SF-SKAT"
     run_protocol.run_protocol()
 
+    # SF-Tractor runs on the SF-GWAS runner, with sfgwas's "tractor" protocol, and needs CP0
+    mock_doc_ref_dict_copy["study_type"] = "SF-GWAS-TRACTOR"
+    run_protocol.run_sfgwas_protocol.reset_mock()
+    run_protocol.run_protocol(phase="3")
+    run_protocol.run_sfgwas_protocol.assert_called_once_with("2", "3", False, None, protocol="tractor")
+    run_protocol.create_cp0.reset_mock()
+    mocker.patch("sfkit.protocol.run_protocol.get_username", return_value="a@a.com")
+    run_protocol.run_protocol()
+    run_protocol.run_sfgwas_protocol.assert_called_with("1", "", False, None, protocol="tractor")
+    run_protocol.create_cp0.assert_called_once()
+
     mock_doc_ref_dict_copy["study_type"] = "garbage"
     mock_doc_ref_dict_copy["demo"] = True
     with pytest.raises(ValueError):

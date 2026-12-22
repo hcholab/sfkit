@@ -19,6 +19,11 @@ from sfkit.utils.helper_functions import (
     plot_assoc,
     postprocess_assoc,
 )
+from sfkit.utils.tractor_helper_functions import RESULTS_FILENAME as TRACTOR_RESULTS_FILENAME
+from sfkit.utils.tractor_helper_functions import make_tractor_results
+
+# sfgwas reads config/<PROTOCOL>; without PROTOCOL it would silently read config/gwas
+SFGWAS_PROTOCOL_NAMES = ("gwas", "pca", "tractor")
 
 
 def get_file_paths() -> Tuple[str, str]:
@@ -52,10 +57,8 @@ def move(source: str, destination: str) -> None:
 
 def run_sfprotocol_with_task_updates(command_list: list, protocol: str, role: str) -> None:
     env = dict(constants.ENV.copy(), PYTHONUNBUFFERED="1", PID=role)
-    if protocol == "gwas":
-        env["PROTOCOL"] = "gwas"
-    elif protocol == "pca":
-        env["PROTOCOL"] = "pca"
+    if protocol in SFGWAS_PROTOCOL_NAMES:
+        env["PROTOCOL"] = protocol
 
     with open(f"stdout_party{role}.txt", "w") as outfile:
         print("Running command: ", command_list)
@@ -86,9 +89,14 @@ def run_sfprotocol_with_task_updates(command_list: list, protocol: str, role: st
                 outfile.write(line + "\n")
                 if constants.SFKIT_PREFIX in line:
                     update_firestore(f"update_firestore::task={line.split(constants.SFKIT_PREFIX)[1]}")
-                elif "Output collectively decrypted and saved to" in line or (
-                    protocol == "pca" and f"Saved data to cache/party{role}/Qpc.txt" in line
-                ) or constants.FORCE_QUIT_MAGIC in line:
+                elif (
+                    "Output collectively decrypted and saved to" in line
+                    or (protocol == "pca" and f"Saved data to cache/party{role}/Qpc.txt" in line)
+                    # CP0 prints the force-quit marker as soon as its own part is done (with
+                    # plain-mult phase 3, often long before the data parties), then waits for
+                    # them to sync; killing it then makes the data parties fail with EOF
+                    or (constants.FORCE_QUIT_MAGIC in line and str(role) != "0")
+                ):
                     timeout = 30
 
                 check_for_failure(command_list, protocol, process, stream, line)
@@ -117,6 +125,9 @@ def post_process_results(role: str, demo: bool, protocol: str) -> None:
         make_new_assoc_and_manhattan_plot(doc_ref_dict, demo, role)
     elif protocol == "pca":
         make_pca_plot(role)
+    elif protocol == "tractor":
+        # the raw sfgwas outputs stay in out/party<role> next to the combined table
+        make_tractor_results(role)
 
     if results_path := doc_ref_dict["personal_parameters"][user_id].get("RESULTS_PATH", {}).get("value", ""):
         copy_results_to_cloud_storage(role, results_path, f"{constants.EXECUTABLES_PREFIX}sfgwas/out/party{role}")
@@ -141,6 +152,9 @@ def post_process_results(role: str, demo: bool, protocol: str) -> None:
 
         with open(f"{constants.EXECUTABLES_PREFIX}sfgwas/out/party{role}/pca_plot.png", "rb") as f:
             website_send_file(f, "pca_plot.png")
+    elif protocol == "tractor" and send_results == "Yes":
+        with open(f"{constants.EXECUTABLES_PREFIX}sfgwas/out/party{role}/{TRACTOR_RESULTS_FILENAME}", "r") as f:
+            website_send_file(f, TRACTOR_RESULTS_FILENAME)
 
     update_firestore("update_firestore::status=Finished protocol!")
 
@@ -170,9 +184,15 @@ def make_new_assoc_and_manhattan_plot(doc_ref_dict: dict, demo: bool, role: str)
             data_path = f.readline().rstrip()
             snp_pos_path = f"{constants.EXECUTABLES_PREFIX}{data_path}/snp_pos.txt"
 
+    # sfgwas writes assoc_<k>.txt for each phenotype k (builds before that wrote assoc.txt);
+    # the website shows the first phenotype's results
+    assoc_file = f"{constants.EXECUTABLES_PREFIX}sfgwas/out/party{role}/assoc.txt"
+    if not os.path.exists(assoc_file):
+        assoc_file = f"{constants.EXECUTABLES_PREFIX}sfgwas/out/party{role}/assoc_0.txt"
+
     postprocess_assoc(
         f"{constants.EXECUTABLES_PREFIX}sfgwas/out/party{role}/new_assoc.txt",
-        f"{constants.EXECUTABLES_PREFIX}sfgwas/out/party{role}/assoc.txt",
+        assoc_file,
         snp_pos_path,
         f"{constants.EXECUTABLES_PREFIX}sfgwas/cache/party{role}/gkeep.txt",
         "",
